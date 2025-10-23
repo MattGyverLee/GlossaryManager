@@ -66,6 +66,17 @@ def normalize_text_for_matching(text):
     text = text.lower().strip()
     return text
 
+def clean_term_text(text):
+    """
+    Cleans the glossary term text by removing UI accelerator ampersands.
+    e.g., "&Layout" -> "Layout"
+    """
+    # First, unescape any potential HTML entities to handle "&amp;"
+    text = html.unescape(text)
+    # Then, remove the ampersand character used for mnemonics
+    text = text.replace('&', '')
+    return text.strip()
+
 
 def get_glossary_terms(file_path=None):
     """Fetch all glossary terms, either from a local file or the API."""
@@ -241,9 +252,12 @@ def find_strings_containing_term(term_text, source_cache, max_results=10):
     normalized_term = normalize_text_for_matching(term_text)
     results = []
 
-    for normalized_source, info in source_cache.items():
+    for normalized_source, info_list in source_cache.items():
         if normalized_term in normalized_source:
-            results.append((info["id"], info["original_text"]))
+            for info in info_list:
+                results.append((info["id"], info["original_text"]))
+                if len(results) >= max_results:
+                    break
             if len(results) >= max_results:
                 break
 
@@ -548,7 +562,7 @@ def find_translation(term_text, target_lang, source_cache, translation_cache, us
         use_llm: Whether to use LLM extraction for partial matches
 
     Returns:
-        A tuple of (translation_text, confidence_score) or (None, None)
+        A tuple of (translation, confidence, options_list) or (None, None, None)
     """
     normalized_term = normalize_text_for_matching(term_text)
 
@@ -571,17 +585,19 @@ def find_translation(term_text, target_lang, source_cache, translation_cache, us
         if len(translations) == 1:
             # Exactly one unique translation found, high confidence.
             raw_translation = list(raw_translations.values())[0]
-            print(f"    Found single unique translation: {term_text} → {raw_translation}")
-            return html.unescape(raw_translation).strip(), "100%"
+            cleaned_translation = clean_term_text(raw_translation)
+            print(f"    Found single unique translation: {term_text} → {cleaned_translation}")
+            return cleaned_translation, "100%", None
         
         elif len(translations) > 1:
             # Multiple different translations found. This is the ambiguity case.
             num_different = len(translations)
             confidence = f"{int(100 / num_different)}%"
-            # Return the first one we found, but with a lowered confidence score.
-            first_raw_translation = list(raw_translations.values())[0]
-            print(f"    Found {num_different} distinct translations for '{term_text}'. Confidence lowered to {confidence}.")
-            return html.unescape(first_raw_translation).strip(), confidence
+            options = [clean_term_text(t) for t in raw_translations.values()]
+            chosen_translation = options[0]
+            
+            print(f"    Found {num_different} distinct translations for '{term_text}'. Options: {options}")
+            return chosen_translation, confidence, options
 
     # --- Fallback Logic: Use LLM for substring extraction ---
     if use_llm:
@@ -603,13 +619,14 @@ def find_translation(term_text, target_lang, source_cache, translation_cache, us
                 print(f"    Attempting LLM extraction for '{term_text}' from {len(source_examples)} examples...")
                 extracted, confidence = extract_translation_with_llm(term_text, source_examples, target_examples, target_lang)
                 if extracted:
-                    print(f"    LLM extracted: {extracted} (Confidence: {confidence})")
-                    return extracted, confidence
+                    cleaned_extracted = clean_term_text(extracted)
+                    print(f"    LLM extracted: {cleaned_extracted} (Confidence: {confidence})")
+                    return cleaned_extracted, confidence, None
 
-    return None, None
+    return None, None, None
 
 
-def add_glossary_term(concept_id, target_lang, translation_text, part_of_speech=None, confidence=None, dry_run=False, modified_terms_list=None):
+def add_glossary_term(concept_id, target_lang, translation_text, part_of_speech=None, confidence=None, translation_options=None, dry_run=False, modified_terms_list=None):
     """Add a translation to an existing glossary concept."""
     if dry_run:
         pos_info = f" (POS: {part_of_speech})" if part_of_speech else ""
@@ -627,6 +644,8 @@ def add_glossary_term(concept_id, target_lang, translation_text, part_of_speech=
                 new_term["data"]["partOfSpeech"] = part_of_speech
             if confidence:
                 new_term["data"]["confidence"] = confidence
+            if translation_options:
+                new_term["data"]["translation-options"] = translation_options
             modified_terms_list.append(new_term)
         return
 
@@ -689,7 +708,7 @@ def main():
     for t in glossary_terms:
         c_id = t["data"]["conceptId"]
         lang = t["data"]["languageId"]
-        txt = t["data"]["text"]
+        txt = clean_term_text(t["data"]["text"])
         pos = t["data"].get("partOfSpeech")
 
         if c_id not in concepts:
@@ -710,6 +729,15 @@ def main():
     for lang in project_langs:
         translation_caches[lang] = fetch_all_translations_for_language(lang, use_cache=use_cache)
 
+    # Filter out languages that have no translations in the cache
+    active_languages = []
+    print("\n-- Checking for languages with no project translations --")
+    for lang in project_langs:
+        if translation_caches.get(lang):
+            active_languages.append(lang)
+        else:
+            print(f"  - Skipping {lang}: No translations found in the project.")
+
     print("\n-- Searching for missing glossary translations --")
     if use_llm:
         print("   LLM extraction enabled (requires OPENAI_API_KEY)")
@@ -725,11 +753,11 @@ def main():
             continue
         source_term = langs["en"]
 
-        for lang in project_langs:
+        for lang in active_languages:
             if lang in langs:
                 continue  # already exists
             
-            translation, confidence = find_translation(source_term, lang, source_cache, translation_caches[lang], use_llm=use_llm)
+            translation, confidence, options = find_translation(source_term, lang, source_cache, translation_caches[lang], use_llm=use_llm)
             
             if translation:
                 if normalize_caps:
@@ -743,6 +771,7 @@ def main():
                     cid, lang, translation,
                     part_of_speech=target_pos,
                     confidence=confidence,
+                    translation_options=options,
                     dry_run=args.dry_run,
                     modified_terms_list=modified_glossary_terms if args.dry_run and args.output_file else None
                 )
