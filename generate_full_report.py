@@ -168,6 +168,8 @@ def generate_full_report(input_file, output_file):
                 text = html.escape(term_data.get('text', '') or '')
                 description = html.escape(term_data.get('description') or '')
                 confidence = term_data.get('confidence', '')
+                alternates = term_data.get('alternates', [])
+                translation_options = term_data.get('translation-options', [])
 
                 # Get background color based on confidence
                 bg_color = get_color_for_confidence(confidence)
@@ -178,6 +180,16 @@ def generate_full_report(input_file, output_file):
                     tooltip_parts.append(f"<strong>Description:</strong> {description}")
                 if confidence:
                     tooltip_parts.append(f"<strong>Confidence:</strong> {confidence}")
+
+                # Add alternates to tooltip if present
+                if alternates and isinstance(alternates, list):
+                    alternates_escaped = [html.escape(str(alt)) for alt in alternates]
+                    tooltip_parts.append(f"<strong>Alternates:</strong> {', '.join(alternates_escaped)}")
+
+                # Add translation options to tooltip if present
+                if translation_options and isinstance(translation_options, list):
+                    options_escaped = [html.escape(str(opt)) for opt in translation_options]
+                    tooltip_parts.append(f"<strong>Translation Options:</strong> {', '.join(options_escaped)}")
 
                 tooltip_html = '<br><br>'.join(tooltip_parts) if tooltip_parts else ''
 
