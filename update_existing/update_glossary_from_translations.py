@@ -22,6 +22,14 @@ import hashlib
 import re
 import html
 
+# Load environment variables from .env file
+try:
+    from dotenv import load_dotenv
+    env_path = Path(__file__).parent / '.env'
+    load_dotenv(dotenv_path=env_path)
+except ImportError:
+    pass  # python-dotenv not installed, will use system env vars
+
 TOKEN = os.getenv("CROWDIN_TOKEN")
 PROJECT_ID = os.getenv("CROWDIN_PROJECT_ID")
 GLOSSARY_ID = os.getenv("CROWDIN_GLOSSARY_ID")
@@ -48,6 +56,18 @@ ANALYSIS_CACHE_DIR.mkdir(exist_ok=True)
 # Cache for POS analysis (LLM)
 POS_CACHE_DIR = LLM_CACHE_DIR / "pos_analysis"
 POS_CACHE_DIR.mkdir(exist_ok=True)
+
+# Prompts directory
+PROMPTS_DIR = Path(__file__).parent / "prompts"
+
+def load_prompt(prompt_name):
+    """Load a prompt template from a markdown file."""
+    prompt_file = PROMPTS_DIR / f"{prompt_name}.md"
+    try:
+        with open(prompt_file, 'r', encoding='utf-8') as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Prompt file not found: {prompt_file}")
 
 def normalize_text_for_matching(text):
     """
@@ -275,13 +295,13 @@ def extract_translation_with_llm(term_text, source_examples, target_examples, ta
         target_lang: Target language code (e.g., "fr")
 
     Returns:
-        A tuple of (Extracted translation or None, confidence score or None)
+        A tuple of (Extracted translation or None, confidence score or None, alternates list or None)
     """
     try:
         from openai import OpenAI
     except ImportError:
         print("    Warning: openai package not installed. Install with: pip install openai")
-        return None, None
+        return None, None, None
 
     # Check for API key, base URL, and model
     api_key = os.getenv("OPENAI_API_KEY")
@@ -290,7 +310,7 @@ def extract_translation_with_llm(term_text, source_examples, target_examples, ta
 
     if not api_key:
         print("    Warning: OPENAI_API_KEY not set. LLM extraction disabled.")
-        return None, None
+        return None, None, None
 
     client = OpenAI(api_key=api_key, base_url=base_url)
 
@@ -303,28 +323,12 @@ def extract_translation_with_llm(term_text, source_examples, target_examples, ta
         normalized_tgt = html.unescape(tgt).replace('&amp;', '').replace('&', '').strip()
         examples_text += f"{i}. English: \"{normalized_src}\"\n   {target_lang}: \"{normalized_tgt}\"\n\n"
 
-    prompt = f"""You are a translation extraction expert. Given example phrase pairs in English and {target_lang}, extract how the term "{term_text}" is translated, and also provide what you think the standalone translation should be.
-
-Example phrase pairs:
-{examples_text}
-
-Task:
-1. Extract the {target_lang} translation of the English term "{term_text}" from the examples above.
-2. Provide your best suggestion for the standalone translation.
-3. Provide a confidence score for your suggestion.
-
-Important guidelines:
-- Preserve the structure of the English term (single word→single word, phrase→phrase).
-- Preserve the part of speech from the English term (noun→noun, verb→verb, command→command, etc.).
-- If the English term is a proper noun or title, follow {target_lang} capitalization rules for proper nouns.
-- The term may appear in different grammatical forms in the examples.
-
-Return your response in this exact format (three lines):
-EXTRACTED: [translation found in examples, or NONE if not found]
-SUGGESTED: [your best suggestion preserving structure and part of speech]
-CONFIDENCE: [your confidence in the SUGGESTED translation, from 0% to 100%]
-
-Do not include any other text or explanation."""
+    prompt_template = load_prompt("translation_extraction")
+    prompt = prompt_template.format(
+        target_lang=target_lang,
+        term_text=term_text,
+        examples_text=examples_text
+    )
 
     try:
         response = client.chat.completions.create(
@@ -339,6 +343,7 @@ Do not include any other text or explanation."""
         extracted = None
         suggested = None
         confidence = None
+        alternates = None
 
         for line in response_text.split('\n'):
             line = line.strip()
@@ -352,12 +357,18 @@ Do not include any other text or explanation."""
                     suggested = None
             elif line.startswith('CONFIDENCE:'):
                 confidence = line.replace('CONFIDENCE:', '').strip()
+            elif line.startswith('ALTERNATES:'):
+                alternates_str = line.replace('ALTERNATES:', '').strip()
+                if alternates_str.upper() not in ['NONE', 'UNKNOWN', '']:
+                    # Parse comma-separated list
+                    alternates = [alt.strip().strip('"').strip("'") for alt in alternates_str.split(',')]
+                    alternates = [alt for alt in alternates if alt]  # Remove empty strings
 
         # Prefer suggested over extracted, but show both
         result = suggested or extracted
 
         if not result:
-            return None, None
+            return None, None, None
 
         # Log what we found
         if extracted and suggested and extracted != suggested:
@@ -365,14 +376,17 @@ Do not include any other text or explanation."""
             print(f"      - Suggested standalone: {suggested}")
             print(f"      - Using: {result}")
 
+        if alternates:
+            print(f"      - Alternates: {', '.join(alternates)}")
+
         # Clean up the result - remove quotes if LLM added them
         result = result.strip('"').strip("'")
 
-        return result, confidence
+        return result, confidence, alternates
 
     except Exception as e:
         print(f"    Warning: LLM extraction failed: {e}")
-        return None, None
+        return None, None, None
 
 def get_source_term_analysis(source_term):
     """
@@ -403,17 +417,8 @@ def get_source_term_analysis(source_term):
 
     client = OpenAI(api_key=api_key, base_url=base_url)
 
-    prompt = f'''Analyze the English term provided. Classify it into one of the following categories:
-- Proper Noun (e.g., "Google", "Digital Bible Library")
-- Acronym (e.g., "API", "DBL")
-- UI Command (e.g., "Edit Profile", "Click here")
-- Common Phrase (e.g., "user name", "a list of items")
-- Common Word (e.g., "user", "bible")
-
-Term: "{source_term}"
-
-Return only the single category name from the list above.
-'''
+    prompt_template = load_prompt("term_analysis")
+    prompt = prompt_template.format(source_term=source_term)
 
     try:
         response = client.chat.completions.create(
@@ -459,23 +464,13 @@ def normalize_capitalization_with_llm(source_term, translated_term, target_lang)
 
     client = OpenAI(api_key=api_key, base_url=base_url)
 
-    prompt = f'''You are a capitalization expert. Your task is to correct the capitalization of a translated term based on its source and the rules of the target language.
-
-**Source Term (English):** "{source_term}"
-**Source Term Type:** {analysis}
-**Target Language:** {target_lang}
-**Term to Correct:** "{translated_term}"
-
-**Instructions:**
-1.  Analyze the source term and its type.
-2.  Consider the capitalization rules for the target language ({target_lang}). For example, German capitalizes all nouns. French has specific rules for titles.
-3.  Correct the capitalization of the "Term to Correct" based on these rules.
-4.  **IMPORTANT:** Return ONLY the corrected term. Do not add explanations, quotes, or any other text. Do not translate the term, only fix its capitalization.
-
-**Example of process (do not use this specific word):** If the source term was "user" (a common noun) and the target language was German, you would correct "benutzer" to "Benutzer".
-
-Return the corrected term now.
-'''
+    prompt_template = load_prompt("capitalization_normalization")
+    prompt = prompt_template.format(
+        source_term=source_term,
+        analysis=analysis,
+        target_lang=target_lang,
+        translated_term=translated_term
+    )
 
     try:
         response = client.chat.completions.create(
@@ -520,14 +515,12 @@ def get_translation_pos_with_llm(term, lang, source_pos):
     client = OpenAI(api_key=api_key, base_url=os.getenv("OPENAI_API_BASE_URL", "https://api.openai.com/v1"))
     model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
-    prompt = f'''Analyze the term provided and determine its part of speech (e.g., noun, verb, adjective).
-    The original English term had the part of speech: '{source_pos}'. The translated term should normally have the same part of speech.
-
-    Term: "{term}"
-    Language: {lang}
-
-    Return only the English name for the part of speech (e.g., "noun", "verb", "adjective").
-    '''
+    prompt_template = load_prompt("pos_determination")
+    prompt = prompt_template.format(
+        source_pos=source_pos,
+        term=term,
+        lang=lang
+    )
 
     try:
         response = client.chat.completions.create(
@@ -617,16 +610,23 @@ def find_translation(term_text, target_lang, source_cache, translation_cache, us
 
             if source_examples and target_examples:
                 print(f"    Attempting LLM extraction for '{term_text}' from {len(source_examples)} examples...")
-                extracted, confidence = extract_translation_with_llm(term_text, source_examples, target_examples, target_lang)
+                extracted, confidence, alternates = extract_translation_with_llm(term_text, source_examples, target_examples, target_lang)
                 if extracted:
                     cleaned_extracted = clean_term_text(extracted)
                     print(f"    LLM extracted: {cleaned_extracted} (Confidence: {confidence})")
+                    # If alternates were provided, clean them and include the extracted term
+                    if alternates:
+                        cleaned_alternates = [clean_term_text(alt) for alt in alternates]
+                        # Add the extracted term to alternates if not already there
+                        if cleaned_extracted not in cleaned_alternates:
+                            cleaned_alternates.insert(0, cleaned_extracted)
+                        return cleaned_extracted, confidence, cleaned_alternates
                     return cleaned_extracted, confidence, None
 
     return None, None, None
 
 
-def add_glossary_term(concept_id, target_lang, translation_text, part_of_speech=None, confidence=None, translation_options=None, dry_run=False, modified_terms_list=None):
+def add_glossary_term(concept_id, target_lang, translation_text, part_of_speech=None, confidence=None, translation_options=None, alternates=None, dry_run=False, modified_terms_list=None):
     """Add a translation to an existing glossary concept."""
     if dry_run:
         pos_info = f" (POS: {part_of_speech})" if part_of_speech else ""
@@ -646,6 +646,8 @@ def add_glossary_term(concept_id, target_lang, translation_text, part_of_speech=
                 new_term["data"]["confidence"] = confidence
             if translation_options:
                 new_term["data"]["translation-options"] = translation_options
+            if alternates:
+                new_term["data"]["alternates"] = alternates
             modified_terms_list.append(new_term)
         return
 
@@ -758,20 +760,23 @@ def main():
                 continue  # already exists
             
             translation, confidence, options = find_translation(source_term, lang, source_cache, translation_caches[lang], use_llm=use_llm)
-            
+
             if translation:
                 if normalize_caps:
                     translation = normalize_capitalization_with_llm(source_term, translation, lang)
-                
+
                 target_pos = None
                 if determine_pos and source_pos:
                     target_pos = get_translation_pos_with_llm(translation, lang, source_pos)
 
+                # options can be either translation-options (from ambiguity) or alternates (from LLM)
+                # We'll pass them as alternates to be consistent with the new field
                 add_glossary_term(
                     cid, lang, translation,
                     part_of_speech=target_pos,
                     confidence=confidence,
-                    translation_options=options,
+                    translation_options=options if isinstance(options, list) and len(options) > 1 else None,
+                    alternates=options,
                     dry_run=args.dry_run,
                     modified_terms_list=modified_glossary_terms if args.dry_run and args.output_file else None
                 )

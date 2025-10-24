@@ -145,3 +145,4 @@ cython_debug/
 
 # Translation cache
 .cache/
+crowdin_cache/
